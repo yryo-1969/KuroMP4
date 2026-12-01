@@ -22,6 +22,7 @@
 #include <shlwapi.h>
 #include <commdlg.h>
 #include <dshow.h>
+#include <commctrl.h>
 #include <cstdio>
 #include <cstdarg>
 #include <string>
@@ -39,11 +40,14 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "strmiids.lib")
+#pragma comment(lib, "comctl32.lib")
 
 // KuroEnc.cpp (MP4 出力 DMO)
 void KuroEnc_SetOutputPath(const std::wstring& avi);
 void KuroEnc_Register();
 void KuroEnc_Unregister();
+void KuroEnc_SetMp4Override(const std::wstring& dummyAvi, const std::wstring& mp4);
+std::wstring KuroEnc_EnsureIni();
 
 // ---------------------------------------------------------------- log
 HMODULE g_self = nullptr;
@@ -521,8 +525,45 @@ static HRESULT WINAPI h_CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD 
     }
     return hr;
 }
+// 「MP4ファイルに出力」 メニューの 状態
+static bool g_mp4Pending = false;      // メニューを 押して、MMD の AVI 出力の 保存ダイアログ待ち
+static bool g_mp4AviSent = false;      // MMD に AVI 出力コマンドを 送った
+static bool g_selectCodec = false;     // 次の AVI 出力設定ダイアログで 「KuroMP4出力」 を 選ぶ
+
 static BOOL WINAPI h_GetSaveFileNameW(LPOPENFILENAMEW ofn)
 {
+    if (g_mp4Pending && ofn && ofn->lpstrFile && ofn->nMaxFile > 8) {
+        g_mp4Pending = false;
+        // MP4 の 名前を 選んでもらう
+        LPCWSTR oFilter = ofn->lpstrFilter, oDef = ofn->lpstrDefExt, oTitle = ofn->lpstrTitle;
+        DWORD oIdx = ofn->nFilterIndex;
+        ofn->lpstrFilter = L"MP4 (*.mp4)\0*.mp4\0";
+        ofn->lpstrDefExt = L"mp4";
+        ofn->lpstrTitle = L"MP4ファイルに出力 (KuroMP4)";
+        ofn->nFilterIndex = 1;
+        std::wstring init = ofn->lpstrFile;
+        if (EndsWithI(init, L".avi")) {
+            init = init.substr(0, init.size() - 4) + L".mp4";
+            if (init.size() < ofn->nMaxFile) wcscpy_s(ofn->lpstrFile, ofn->nMaxFile, init.c_str());
+        }
+        BOOL r = o_GetSaveFileNameW(ofn);
+        ofn->lpstrFilter = oFilter; ofn->lpstrDefExt = oDef; ofn->lpstrTitle = oTitle; ofn->nFilterIndex = oIdx;
+        if (!r) { LOG("MP4 save dialog cancelled"); return r; }
+        std::wstring mp4 = ofn->lpstrFile;
+        if (!EndsWithI(mp4, L".mp4")) mp4 += L".mp4";
+        std::wstring dummy = mp4.substr(0, mp4.size() - 4) + L".kuromp4_tmp.avi";   // MMD が 書く 小さい AVI (あとで 消す)
+        if (dummy.size() >= ofn->nMaxFile) { LOG("MP4 path too long"); return FALSE; }
+        wcscpy_s(ofn->lpstrFile, ofn->nMaxFile, dummy.c_str());
+        size_t slash = dummy.find_last_of(L"\\/");
+        ofn->nFileOffset = (WORD)(slash == std::wstring::npos ? 0 : slash + 1);
+        ofn->nFileExtension = (WORD)(dummy.size() - 3);
+        if (ofn->lpstrFileTitle && ofn->nMaxFileTitle) wcsncpy_s(ofn->lpstrFileTitle, ofn->nMaxFileTitle, dummy.c_str() + ofn->nFileOffset, _TRUNCATE);
+        KuroEnc_SetMp4Override(dummy, mp4);
+        KuroEnc_SetOutputPath(dummy);
+        g_selectCodec = true;
+        LOG("MP4 menu: %s (dummy %s)", U8(mp4).c_str(), U8(dummy).c_str());
+        return r;
+    }
     BOOL r = o_GetSaveFileNameW(ofn);
     if (r && ofn && ofn->lpstrFile) {
         std::wstring f = ofn->lpstrFile;
@@ -530,6 +571,136 @@ static BOOL WINAPI h_GetSaveFileNameW(LPOPENFILENAMEW ofn)
         if (EndsWithI(f, L".avi")) KuroEnc_SetOutputPath(f);
     }
     return r;
+}
+
+// ---------------------------------------------------------------- menu: 「MP4ファイルに出力」
+static const UINT kCmdMp4 = 0xBF41, kCmdMp4Top = 0xBF42, kCmdIni = 0xBF43;
+static HWND g_mainWnd = nullptr;
+static UINT g_aviCmd = 0;
+static bool g_menuDone = false;
+
+static HWND FindMmdWindow()
+{
+    if (HMODULE mp = GetModuleHandleW(L"MMDPlugin.dll")) {
+        using F = HWND (*)();
+        if (auto f = (F)GetProcAddress(mp, "getHWND")) if (HWND h = f()) return h;
+    }
+    struct C { HWND h = nullptr; } c;
+    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+        if (pid != GetCurrentProcessId() || !IsWindowVisible(h) || GetWindow(h, GW_OWNER) || !GetMenu(h)) return TRUE;
+        ((C*)lp)->h = h; return FALSE;
+    }, (LPARAM)&c);
+    return c.h;
+}
+static void SetupMenu();
+static LRESULT CALLBACK MainSubclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+static UINT g_setupMsg = 0;
+static DWORD g_createTick = 0;
+static LONG g_presents = 0;
+static bool g_setupPosted = false;
+static void MaybePostSetup()
+{
+    if (g_menuDone || g_setupPosted) return;
+    DWORD dt = GetTickCount() - g_createTick;
+    if (!((g_presents >= 2 && dt > 2000) || dt > 20000)) return;
+    g_setupPosted = true;
+    LOG("menu: setup (presents %ld, %lu ms)", g_presents, dt);
+    SetupMenu();
+}
+static void SetupMenu()
+{
+    if (g_menuDone) return;
+    g_menuDone = true;                   // set first: menu calls below send messages back to us
+    HWND w = FindMmdWindow();
+    HMENU bar = w ? GetMenu(w) : nullptr;
+    if (!bar) { LOG("menu: no menu bar"); return; }
+    HMENU file = GetSubMenu(bar, 0);
+    if (!file) { LOG("menu: no file menu"); return; }
+    int pos = -1;
+    for (int i = 0, n = GetMenuItemCount(file); i < n; ++i) {
+        wchar_t t[256] = {};
+        GetMenuStringW(file, i, t, 256, MF_BYPOSITION);
+        if (wcsstr(t, L"AVI") && !GetSubMenu(file, i) && !wcsstr(t, L"背景") && !wcsstr(t, L"back")) {
+            pos = i; g_aviCmd = GetMenuItemID(file, i);
+            LOG("menu: AVI item \"%s\" id %u at %d", U8(t).c_str(), g_aviCmd, i);
+            break;
+        }
+    }
+    if (pos < 0 || g_aviCmd == 0 || g_aviCmd == (UINT)-1) { LOG("menu: AVI output item not found"); return; }
+    g_mainWnd = w;
+    InsertMenuW(file, pos + 1, MF_BYPOSITION | MF_STRING, kCmdMp4, L"MP4ファイルに出力(KuroMP4)");
+    HMENU sub = CreatePopupMenu();
+    AppendMenuW(sub, MF_STRING, kCmdMp4Top, L"MP4ファイルに出力(&M)...");
+    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sub, MF_STRING, kCmdIni, L"MP4出力の設定 (KuroMP4.ini) を開く");
+    // 「MMDPlugin」 の 右 (右寄せの 「MMEffect」 より 前) に 置く
+    int at = -1;
+    for (int i = 0, n = GetMenuItemCount(bar); i < n; ++i) {
+        wchar_t t[128] = {}; GetMenuStringW(bar, i, t, 128, MF_BYPOSITION);
+        if (wcsncmp(t, L"MMEffect", 8) == 0) { at = i; break; }
+    }
+    if (at >= 0) InsertMenuW(bar, at, MF_BYPOSITION | MF_POPUP | MF_STRING, (UINT_PTR)sub, L"KuroMP4");
+    else AppendMenuW(bar, MF_POPUP | MF_STRING, (UINT_PTR)sub, L"KuroMP4");
+    DrawMenuBar(w);
+    if (!SetWindowSubclass(w, MainSubclass, 0x4B4D, 0)) LOG("menu: SetWindowSubclass failed");
+    LOG("menu: added");
+}
+// AVI 出力設定ダイアログの コーデック欄で 「KuroMP4出力」 を 選ぶ
+static bool SelectOurCodec(HWND dlg)
+{
+    struct C { HWND combo = nullptr; int idx = -1; } c;
+    EnumChildWindows(dlg, [](HWND h, LPARAM lp) -> BOOL {
+        wchar_t cls[32]; GetClassNameW(h, cls, 32);
+        if (_wcsicmp(cls, L"ComboBox") != 0) return TRUE;
+        LRESULT i = SendMessageW(h, CB_FINDSTRING, (WPARAM)-1, (LPARAM)L"KuroMP4出力");
+        if (i == CB_ERR) return TRUE;
+        ((C*)lp)->combo = h; ((C*)lp)->idx = (int)i; return FALSE;
+    }, (LPARAM)&c);
+    if (!c.combo) return false;
+    SendMessageW(c.combo, CB_SETCURSEL, c.idx, 0);
+    SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(c.combo), CBN_SELCHANGE), (LPARAM)c.combo);
+    LOG("codec: selected KuroMP4出力 (index %d)", c.idx);
+    return true;
+}
+static void OnCallWndProc(const CWPSTRUCT* m)
+{
+    MaybePostSetup();
+    if (g_selectCodec && (m->message == WM_SHOWWINDOW || m->message == WM_ACTIVATE)) {
+        wchar_t cls[16]; GetClassNameW(m->hwnd, cls, 16);
+        if (wcscmp(cls, L"#32770") == 0 && SelectOurCodec(m->hwnd)) g_selectCodec = false;
+    }
+}
+static std::pair<bool, LRESULT> OnMainWndProc(HWND h, UINT msg, WPARAM wp, LPARAM);
+static LRESULT CALLBACK MainSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
+{
+    auto r = OnMainWndProc(h, msg, wp, lp);
+    if (r.first) return r.second;
+    return DefSubclassProc(h, msg, wp, lp);
+}
+static std::pair<bool, LRESULT> OnMainWndProc(HWND h, UINT msg, WPARAM wp, LPARAM)
+{
+    if (g_setupMsg && msg == g_setupMsg) { SetupMenu(); return { true, 0 }; }
+    if (msg != WM_COMMAND || HIWORD(wp) != 0 || h != g_mainWnd) return { false, 0 };
+    UINT id = LOWORD(wp);
+    if (id == kCmdMp4 || id == kCmdMp4Top) {
+        LOG("menu: MP4 output");
+        g_mp4Pending = true; g_mp4AviSent = true; g_selectCodec = false;
+        PostMessageW(h, WM_COMMAND, MAKEWPARAM(g_aviCmd, 0), 0);
+        return { true, 0 };
+    }
+    if (id == kCmdIni) {
+        std::wstring ini = KuroEnc_EnsureIni();
+        ShellExecuteW(h, L"open", L"notepad.exe", (L"\"" + ini + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        return { true, 0 };
+    }
+    if (id == g_aviCmd) {
+        if (g_mp4AviSent) g_mp4AviSent = false;          // our own posted command
+        else { g_mp4Pending = false; g_selectCodec = false; }   // normal AVI output
+    } else if (g_mp4Pending && !g_mp4AviSent) {
+        g_mp4Pending = false;                             // the MP4 export was abandoned (e.g. MMPlus 「いいえ」)
+    }
+    return { false, 0 };
 }
 
 // ---------------------------------------------------------------- IAT patch
@@ -595,7 +766,11 @@ class KuroMP4Plugin : public MMDPluginDLL3
 public:
     explicit KuroMP4Plugin(IDirect3DDevice9*) {}
     const char* getPluginTitle() const override { return "KuroMP4"; }
-    void stop() override { KuroEnc_Unregister(); }
+    void stop() override { if (g_mainWnd) RemoveWindowSubclass(g_mainWnd, MainSubclass, 0x4B4D); KuroEnc_Unregister(); }
+    // メニューは MMD の 準備が 終わって 描画が 回りだしてから 足す (早すぎると MMD が 落ちる)
+    void PostPresent(CONST RECT*, CONST RECT*, HWND, CONST RGNDATA*, HRESULT&) override { ++g_presents; }
+    void Present(CONST RECT*, CONST RECT*, HWND, CONST RGNDATA*) override { ++g_presents; }
+    void WndProc(const CWPSTRUCT* param) override { if (param) OnCallWndProc(param); }
 };
 
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
@@ -614,6 +789,7 @@ extern "C" MMD_PLUGIN_API MMDPluginDLL3* create3(IDirect3DDevice9* d)
 {
     { FILE* f = nullptr; if (_wfopen_s(&f, g_logPath.c_str(), L"w") == 0 && f) fclose(f); }
     LOG("KuroMP4 create3 (build %s %s)", __DATE__, __TIME__);
+    g_createTick = GetTickCount();
     if (!g_hooked) { InstallHooks(); g_hooked = true; }
     KuroEnc_Register();                                   // 「KuroMP4出力」 を 圧縮コーデック一覧に 出す (HKCU)
     return new KuroMP4Plugin(d);

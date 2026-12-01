@@ -127,6 +127,20 @@ static std::wstring GetAviPath()
     std::lock_guard<std::mutex> lk(g_pathMx);
     return g_aviPath;
 }
+std::wstring KuroEnc_EnsureIni() { LoadSettings(); return DllDir() + L"\\KuroMP4.ini"; }
+// 「MP4ファイルに出力」 メニュー: MMD には ダミー AVI の 名前を 渡し、最終の MP4 名を ここで 覚えておく
+static std::wstring g_ovDummy, g_ovMp4;
+void KuroEnc_SetMp4Override(const std::wstring& dummyAvi, const std::wstring& mp4)
+{
+    std::lock_guard<std::mutex> lk(g_pathMx);
+    g_ovDummy = dummyAvi; g_ovMp4 = mp4;
+}
+static bool TakeMp4Override(const std::wstring& avi, std::wstring& mp4)
+{
+    std::lock_guard<std::mutex> lk(g_pathMx);
+    if (avi.empty() || g_ovDummy.empty() || _wcsicmp(avi.c_str(), g_ovDummy.c_str()) != 0) return false;
+    mp4 = g_ovMp4; return true;
+}
 static std::wstring ReplaceExt(const std::wstring& p, const wchar_t* ext)
 {
     size_t slash = p.find_last_of(L"\\/");
@@ -587,7 +601,7 @@ static bool Remux(const std::wstring& videoMp4, const std::vector<int16_t>& pcm,
 }
 
 // after the export: wait for the AVI to be closed, then add audio and clean up
-static void PostProcess(std::wstring aviPath, std::wstring tmpMp4, std::wstring finalMp4, Settings st)
+static void PostProcess(std::wstring aviPath, std::wstring tmpMp4, std::wstring finalMp4, Settings st, bool forceDeleteAvi)
 {
     ComInit com;
     EnsureMFStarted();
@@ -631,7 +645,7 @@ static void PostProcess(std::wstring aviPath, std::wstring tmpMp4, std::wstring 
         if (MoveFileExW(tmpMp4.c_str(), finalMp4.c_str(), MOVEFILE_REPLACE_EXISTING)) { done = true; LOG("post: video-only MP4 -> %s", U8(finalMp4).c_str()); }
         else LOG("post: rename failed %lu", GetLastError());
     }
-    if (done && haveAvi && st.deleteAvi) {
+    if (done && haveAvi && (st.deleteAvi || forceDeleteAvi)) {
         BOOL d = DeleteFileW(aviPath.c_str());
         LOG("post: delete dummy avi %s", d ? "ok" : "failed");
     }
@@ -697,6 +711,7 @@ class KuroEncDMO : public IMediaObject
     bool encFailed = false;
     LONGLONG frameNo = 0;
     std::wstring aviPath, tmpMp4, finalMp4;
+    bool mp4Menu = false;
     Settings st;
 
 public:
@@ -885,6 +900,7 @@ private:
     {
         st = LoadSettings();
         aviPath = GetAviPath();
+        mp4Menu = false;
         if (aviPath.empty()) {
             wchar_t desk[MAX_PATH] = L".";
             SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, desk);
@@ -892,6 +908,9 @@ private:
             wchar_t nm[64]; swprintf_s(nm, L"\\KuroMP4_%04d%02d%02d_%02d%02d%02d.mp4", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
             finalMp4 = std::wstring(desk) + nm;
             LOG("KuroEnc: AVI output path unknown -> %s", U8(finalMp4).c_str());
+        } else if (TakeMp4Override(aviPath, finalMp4)) {
+            mp4Menu = true;
+            LOG("KuroEnc: MP4 menu export -> %s", U8(finalMp4).c_str());
         } else finalMp4 = ReplaceExt(aviPath, L".mp4");
         tmpMp4 = ReplaceExt(finalMp4, L".kuromp4_tmp.mp4");
         frameNo = 0;
@@ -910,7 +929,7 @@ private:
         delete mp4; mp4 = nullptr;
         encFailed = false;
         if (n > 0) {
-            std::thread(PostProcess, aviPath, tmpMp4, finalMp4, st).detach();
+            std::thread(PostProcess, aviPath, tmpMp4, finalMp4, st, mp4Menu).detach();
         } else DeleteFileW(tmpMp4.c_str());
         aviPath.clear();
     }
