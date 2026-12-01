@@ -107,6 +107,7 @@ struct Movie
     LONG curIdx = -1;             // index of frame in cur
     std::vector<BYTE> cur;        // top-down BGRA w*h*4
     bool eof = false;
+    LONG endIdx = -1;             // last frame the decoder actually delivered before end-of-stream (-1 = unknown)
     std::mutex mx;
 
     LONG IdxOf(LONGLONG t) const { return (LONG)((t * (LONGLONG)fpsN + (LONGLONG)fpsD * 5000000) / ((LONGLONG)fpsD * 10000000)); }
@@ -155,7 +156,12 @@ struct Movie
             DWORD si = 0, fl = 0; LONGLONG ts = 0; IMFSample* s = nullptr;
             HRESULT hr = rd->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &si, &fl, &ts, &s);
             if (FAILED(hr)) { LOG("ReadSample failed %08X", hr); eof = true; return -1; }
-            if (fl & MF_SOURCE_READERF_ENDOFSTREAM) { if (s) s->Release(); eof = true; return -1; }
+            if (fl & MF_SOURCE_READERF_ENDOFSTREAM) {
+                if (s) s->Release();
+                eof = true;
+                if (curIdx >= 0 && curIdx > endIdx) { endIdx = curIdx; LOG("end of video at frame %ld (length %ld)", endIdx, frames); }
+                return -1;
+            }
             if (fl & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
                 IMFMediaType* out = nullptr;
                 if (SUCCEEDED(rd->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &out))) {
@@ -205,6 +211,9 @@ struct Movie
     {
         if (idx < 0) idx = 0;
         if (idx >= frames) idx = frames - 1;
+        // past the last real frame (the container length can be a frame or two longer than what decodes):
+        // keep showing the last frame instead of re-decoding from the keyframe on every request
+        if (endIdx >= 0 && idx > endIdx) idx = endIdx;
         if (idx == curIdx) return;
         if (idx > curIdx && idx - curIdx <= 45 && !eof) {          // short forward: just decode
             while (curIdx < idx) if (ReadNext() < 0) break;
