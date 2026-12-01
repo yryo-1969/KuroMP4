@@ -1,4 +1,5 @@
 // KuroMP4 — MMDPlugin プラグイン: MP4 などを 変換なしで 背景動画として 読み込む (くろ作 2026-11-17)
+//            + MP4 出力 「KuroMP4出力」 (KuroEnc.cpp, 2026-12-01)
 //
 //  しくみ
 //   * MikuMikuDance.exe の AVIFIL32 の 関数 (AVIFileOpenW など) を IAT で 横取りする。
@@ -19,6 +20,8 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <shlwapi.h>
+#include <commdlg.h>
+#include <dshow.h>
 #include <cstdio>
 #include <cstdarg>
 #include <string>
@@ -34,12 +37,19 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "strmiids.lib")
+
+// KuroEnc.cpp (MP4 出力 DMO)
+void KuroEnc_SetOutputPath(const std::wstring& avi);
+void KuroEnc_Register();
+void KuroEnc_Unregister();
 
 // ---------------------------------------------------------------- log
-static HMODULE g_self = nullptr;
+HMODULE g_self = nullptr;
 static std::wstring g_logPath;
 static std::mutex g_logMx;
-static void LOG(const char* fmt, ...)
+void LOG(const char* fmt, ...)
 {
     std::lock_guard<std::mutex> lk(g_logMx);
     if (g_logPath.empty()) return;
@@ -50,7 +60,7 @@ static void LOG(const char* fmt, ...)
     va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
     fputc('\n', f); fclose(f);
 }
-static std::string U8(const std::wstring& w)
+std::string U8(const std::wstring& w)
 {
     if (w.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
@@ -479,6 +489,49 @@ static errno_t __cdecl h_wsopen_s(int* fh, const wchar_t* n, int of, int sh, int
     return o_wsopen_s(fh, n, of, sh, pm);
 }
 
+// ---------------------------------------------------------------- AVI 出力先 (MP4 出力用)
+// MMD は ICaptureGraphBuilder2::SetOutputFileName で AVI の 出力先を 決める。それを 横取りして 覚える。
+using PFN_CoCreateInstance = HRESULT (WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+using PFN_SetOutputFileName = HRESULT (STDMETHODCALLTYPE*)(ICaptureGraphBuilder2*, const GUID*, LPCOLESTR, IBaseFilter**, IFileSinkFilter**);
+using PFN_GetSaveFileNameW = BOOL (WINAPI*)(LPOPENFILENAMEW);
+static PFN_CoCreateInstance o_CoCreateInstance;
+static PFN_SetOutputFileName o_SetOutputFileName;
+static PFN_GetSaveFileNameW o_GetSaveFileNameW;
+static HRESULT STDMETHODCALLTYPE h_SetOutputFileName(ICaptureGraphBuilder2* self, const GUID* type, LPCOLESTR file, IBaseFilter** ppf, IFileSinkFilter** sink)
+{
+    if (file) { LOG("SetOutputFileName %s", U8(file).c_str()); KuroEnc_SetOutputPath(file); }
+    return o_SetOutputFileName(self, type, file, ppf, sink);
+}
+static HRESULT WINAPI h_CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD ctx, REFIID iid, LPVOID* ppv)
+{
+    HRESULT hr = o_CoCreateInstance(clsid, outer, ctx, iid, ppv);
+    if (SUCCEEDED(hr) && ppv && *ppv && IsEqualCLSID(clsid, CLSID_CaptureGraphBuilder2) && !o_SetOutputFileName) {
+        ICaptureGraphBuilder2* cgb = nullptr;
+        if (SUCCEEDED(((IUnknown*)*ppv)->QueryInterface(IID_ICaptureGraphBuilder2, (void**)&cgb))) {
+            void** vt = *(void***)cgb;            // 0-2 IUnknown, 3 SetFiltergraph, 4 GetFiltergraph, 5 SetOutputFileName
+            DWORD prot;
+            if (VirtualProtect(&vt[5], sizeof(void*), PAGE_READWRITE, &prot)) {
+                o_SetOutputFileName = (PFN_SetOutputFileName)vt[5];
+                vt[5] = (void*)h_SetOutputFileName;
+                VirtualProtect(&vt[5], sizeof(void*), prot, &prot);
+                LOG("hooked ICaptureGraphBuilder2::SetOutputFileName");
+            }
+            cgb->Release();
+        }
+    }
+    return hr;
+}
+static BOOL WINAPI h_GetSaveFileNameW(LPOPENFILENAMEW ofn)
+{
+    BOOL r = o_GetSaveFileNameW(ofn);
+    if (r && ofn && ofn->lpstrFile) {
+        std::wstring f = ofn->lpstrFile;
+        LOG("GetSaveFileNameW -> %s", U8(f).c_str());
+        if (EndsWithI(f, L".avi")) KuroEnc_SetOutputPath(f);
+    }
+    return r;
+}
+
 // ---------------------------------------------------------------- IAT patch
 static void* PatchIAT(HMODULE mod, const char* dll, const char* fn, void* nf)
 {
@@ -532,6 +585,8 @@ static void InstallHooks()
     Hook("KERNEL32.dll", "CreateFileW", h_CreateFileW, o_CreateFileW);
     Hook("MSVCR90.dll", "_wfopen_s", h_wfopen_s, o_wfopen_s);
     Hook("MSVCR90.dll", "_wsopen_s", h_wsopen_s, o_wsopen_s);
+    Hook("ole32.dll", "CoCreateInstance", h_CoCreateInstance, o_CoCreateInstance);
+    Hook("COMDLG32.dll", "GetSaveFileNameW", h_GetSaveFileNameW, o_GetSaveFileNameW);
 }
 
 // ---------------------------------------------------------------- plugin
@@ -540,6 +595,7 @@ class KuroMP4Plugin : public MMDPluginDLL3
 public:
     explicit KuroMP4Plugin(IDirect3DDevice9*) {}
     const char* getPluginTitle() const override { return "KuroMP4"; }
+    void stop() override { KuroEnc_Unregister(); }
 };
 
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID)
@@ -559,6 +615,7 @@ extern "C" MMD_PLUGIN_API MMDPluginDLL3* create3(IDirect3DDevice9* d)
     { FILE* f = nullptr; if (_wfopen_s(&f, g_logPath.c_str(), L"w") == 0 && f) fclose(f); }
     LOG("KuroMP4 create3 (build %s %s)", __DATE__, __TIME__);
     if (!g_hooked) { InstallHooks(); g_hooked = true; }
+    KuroEnc_Register();                                   // 「KuroMP4出力」 を 圧縮コーデック一覧に 出す (HKCU)
     return new KuroMP4Plugin(d);
 }
 extern "C" MMD_PLUGIN_API void destroy3(MMDPluginDLL3* p) { delete p; }

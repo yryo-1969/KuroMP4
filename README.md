@@ -1,4 +1,4 @@
-﻿# KuroMP4（MP4背景動画プラグイン）
+﻿# KuroMP4（MP4背景動画・MP4出力プラグイン）
 
 MikuMikuDance の背景動画（「背景AVI」）に、`.mp4` などの動画を**変換なしでそのまま**使えるようにする MMDPlugin 用プラグインです。
 
@@ -7,6 +7,7 @@ MMD の背景動画は本来 `.avi` しか読み込めません。そのため�
 - 変換・待ち時間なし。元の動画の画質のまま
 - 再生、フレーム移動、AVI出力でも背景が正しく映ります
 - 背景にMP4を入れたまま `.pmm` を保存して、開き直しても背景が戻ります
+- **MP4 で直接書き出せます**（v1.1.0〜）。いつもの「AVIファイルに出力」でコーデックに「KuroMP4出力」を選ぶだけで、音声つきの MP4（H.264＋AAC）ができます
 
 対応している形式: `.mp4` `.m4v` `.mov` `.mkv` `.webm` `.wmv`
 （Windows に入っているデコーダーで読み込みます。H.264 の MP4 はそのまま読めます。HEVC(H.265)・VP9・AV1 などは、Microsoft Store の拡張機能が入っていないと読めない場合があります）
@@ -19,7 +20,7 @@ MMD の背景動画は本来 `.avi` しか読み込めません。そのため�
 
 ## ダウンロードと導入
 
-1. [Releases](../../releases) から `KuroMP4_v1.0.1.zip` をダウンロードして展開します。
+1. [Releases](../../releases) から最新の `KuroMP4_vX.X.X.zip` をダウンロードして展開します。
 2. MMD のフォルダの中の `plugin` フォルダに、`KuroMP4` フォルダごと入れます。
    ```
    MikuMikuDance_v932x64\
@@ -38,6 +39,30 @@ MMD の背景動画は本来 `.avi` しか読み込めません。そのため�
 - 表示のオン・オフは、いつもどおり「背景(B)」メニューの「背景AVI表示」で切り替えられます。
 - 音声は読み込まれません。音を合わせたいときは、今までどおり `.wav` を「音声の読み込み」で別に読み込んでください。
 
+## MP4 で書き出す（KuroMP4出力）
+
+1. いつもどおり「ファイル」→「AVIファイルに出力」を選び、保存する名前（`○○.avi`）を決めます。
+2. 「AVI出力設定」の「ビデオ圧縮コーデック」で **「KuroMP4出力 (MP4 H.264)」** を選んで OK。
+3. 書き出しが終わると、同じ場所に **`○○.mp4`**（映像 H.264＋音声 AAC）ができます。
+   - 音声は「WAVEも出力する」にチェックが入っていれば入ります。
+   - MMD が作る小さいダミーの `○○.avi`（中身は音声だけ）は、MP4 ができたら自動で消えます。
+
+- 画質の初期値は 1920x1080 で 80Mbps（ほぼ劣化なし）。解像度に合わせて自動で増減します（上限 240Mbps）。4K でも書き出せます。
+- NVIDIA などの GPU エンコーダが使えるときは自動で使います（速い）。使えないときは Windows 標準のソフトエンコーダで書き出します。
+- AVI の「約44GBで止まる」問題がなく、ファイルもずっと小さくなります（1080p・10分でおよそ6GB）。
+- 設定は `plugin\KuroMP4\KuroMP4.ini`（初回の書き出しで自動で作られます）で変えられます。
+
+  | 項目 | 初期値 | 内容 |
+  |---|---|---|
+  | `Bitrate1080p` | 80 | 1920x1080 のときのビットレート（Mbps） |
+  | `MaxBitrate` | 240 | ビットレートの上限（Mbps） |
+  | `Hardware` | 1 | 1 = GPU エンコーダを使う、0 = いつもソフト |
+  | `AudioKbps` | 192 | 音声のビットレート（96 / 128 / 160 / 192） |
+  | `DeleteAvi` | 1 | 1 = ダミー AVI を消す、0 = 残す |
+  | `KeyframeSeconds` | 1 | キーフレームの間隔（秒） |
+
+- 「KuroMP4出力」は、MMD の起動時に KuroMP4 が自動でコーデック一覧に登録します（今のユーザーだけに登録。管理者権限は不要）。KuroMP4 を消したあと一覧に残っていたら、レジストリの `HKEY_CURRENT_USER\Software\Classes\CLSID\{EE61475B-68BA-4B50-9F0D-2F5B1333A06A}` と `HKEY_CURRENT_USER\Software\Classes\DirectShow\MediaObjects\EE61475B-68BA-4B50-9F0D-2F5B1333A06A`（と `…\MediaObjects\Categories\33D9A760-90C8-11D0-BD43-00A0C911CE86\` の中の同じ名前のキー）を消してください。
+
 ## 注意事項
 
 - 「背景AVIファイル読込」のファイル選択画面には、MP4 が表示されません。ドラッグ＆ドロップで読み込んでください。
@@ -51,7 +76,9 @@ MMD の背景動画は本来 `.avi` しか読み込めません。そのため�
 
 ## しくみ（開発者向け）
 
-MikuMikuDance.exe が使う AVIFile API（`AVIFileOpenW` / `AVIStreamGetFrame` など）をインポートテーブルで横取りします。動画ファイルのときだけ Media Foundation（`IMFSourceReader`）でデコードして、AVI のふりをして1枚ずつ MMD に渡します。ふつうの AVI はそのまま本来の処理に流します。
+**MP4 出力**: MMD 9.32 は AVI 出力を DirectShow で行います（映像 → 選んだ圧縮コーデック → AVI Mux → File Writer）。KuroMP4 はビデオ圧縮 DMO（`IMediaObject`）「KuroMP4出力」を HKCU に登録し、MMD から渡される RGB の絵を NV12（BT.709）に変換して Media Foundation の `IMFSinkWriter` で H.264 の MP4 にします。AVI Mux には 16 バイトのダミーの絵だけを渡します。出力先は `ICaptureGraphBuilder2::SetOutputFileName` を横取りして知ります。書き出し後、AVI が閉じられたら中の音声（PCM）を取り出し、H.264 はそのままコピー＋音声は AAC にして最終の MP4 を作ります（`src/KuroEnc.cpp`）。
+
+**背景動画**: MikuMikuDance.exe が使う AVIFile API（`AVIFileOpenW` / `AVIStreamGetFrame` など）をインポートテーブルで横取りします。動画ファイルのときだけ Media Foundation（`IMFSourceReader`）でデコードして、AVI のふりをして1枚ずつ MMD に渡します。ふつうの AVI はそのまま本来の処理に流します。
 
 ドラッグ＆ドロップのときは、`DragQueryFile` で `x.mp4` を `x.mp4.avi` に見せて、MMD に背景AVIとして扱わせます。そのあと、ファイルの存在確認（`_wsopen_s` など）や読み込みのときに、本物の `x.mp4` へつなぎ直します。
 
