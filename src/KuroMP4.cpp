@@ -48,6 +48,7 @@ void KuroEnc_Register();
 void KuroEnc_Unregister();
 void KuroEnc_SetMp4Override(const std::wstring& dummyAvi, const std::wstring& mp4);
 std::wstring KuroEnc_EnsureIni();
+bool KuroEnc_AskVolume(HWND owner);
 
 // ---------------------------------------------------------------- log
 HMODULE g_self = nullptr;
@@ -425,6 +426,7 @@ static BOOL WINAPI h_GetSaveFileNameW(LPOPENFILENAMEW ofn)
         BOOL r = o_GetSaveFileNameW(ofn);
         ofn->lpstrFilter = oFilter; ofn->lpstrDefExt = oDef; ofn->lpstrTitle = oTitle; ofn->nFilterIndex = oIdx;
         if (!r) { LOG("MP4 save dialog cancelled"); return r; }
+        if (!KuroEnc_AskVolume(ofn->hwndOwner)) return FALSE;    // 音量の 画面 (キャンセル = 書き出しを やめる)
         std::wstring mp4 = ofn->lpstrFile;
         if (!EndsWithI(mp4, L".mp4")) mp4 += L".mp4";
         std::wstring dummy = mp4.substr(0, mp4.size() - 4) + L".kuromp4_tmp.avi";   // MMD が 書く 小さい AVI (あとで 消す)

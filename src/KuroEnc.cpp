@@ -27,6 +27,8 @@
 #include <strmif.h>
 #include <shlwapi.h>
 #include <shlobj.h>
+#include <commctrl.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <string>
@@ -47,6 +49,9 @@
 #pragma comment(lib, "strmiids.lib")
 #pragma comment(lib, "dmoguids.lib")
 #pragma comment(lib, "msdmo.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "comctl32.lib")
 
 #pragma comment(linker, "/EXPORT:DllGetClassObject,PRIVATE")
 #pragma comment(linker, "/EXPORT:DllCanUnloadNow,PRIVATE")
@@ -74,6 +79,8 @@ struct Settings
     int audioKbps = 192;
     int deleteAvi = 1;
     int gopSeconds = 1;
+    int audioVolume = 100;  // % (0-400)
+    int audioNormalize = 0; // 1 = 音割れしない 最大の 音量に 自動で そろえる
 };
 static std::wstring DllDir()
 {
@@ -99,7 +106,11 @@ static Settings LoadSettings()
             L"; 1 = MP4 が できたら MMD が 作った 小さい ダミー AVI を 消す、0 = 残す\r\n"
             L"DeleteAvi=1\r\n"
             L"; キーフレームの 間隔 (秒)\r\n"
-            L"KeyframeSeconds=1\r\n";
+            L"KeyframeSeconds=1\r\n"
+            L"; 音量 (%): 100 = そのまま。0〜400。「MP4ファイルに出力」の ときに 出る 画面でも 変えられる\r\n"
+            L"AudioVolume=100\r\n"
+            L"; 1 = 音割れしない 最大の 音量に 自動で そろえる (ノーマライズ。AudioVolume は 使わない)\r\n"
+            L"AudioNormalize=0\r\n";
         HANDLE h = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) { DWORD wr; WriteFile(h, txt, (DWORD)(wcslen(txt) * 2), &wr, nullptr); CloseHandle(h); }
     }
@@ -110,6 +121,8 @@ static Settings LoadSettings()
     s.audioKbps = (int)GetPrivateProfileIntW(L"Output", L"AudioKbps", 192, ini.c_str());
     s.deleteAvi = GetPrivateProfileIntW(L"Output", L"DeleteAvi", 1, ini.c_str());
     s.gopSeconds = std::clamp((int)GetPrivateProfileIntW(L"Output", L"KeyframeSeconds", 1, ini.c_str()), 1, 60);
+    s.audioVolume = std::clamp((int)GetPrivateProfileIntW(L"Output", L"AudioVolume", 100, ini.c_str()), 0, 400);
+    s.audioNormalize = GetPrivateProfileIntW(L"Output", L"AudioNormalize", 0, ini.c_str()) ? 1 : 0;
     if (s.audioKbps != 96 && s.audioKbps != 128 && s.audioKbps != 160) s.audioKbps = 192;
     return s;
 }
@@ -600,6 +613,26 @@ static bool Remux(const std::wstring& videoMp4, const std::vector<int16_t>& pcm,
     return ok;
 }
 
+// 音量 (AudioVolume %) か ノーマライズ (ピークを -1 dBFS に) を かける。はみ出しは 切る
+static void ApplyVolume(std::vector<int16_t>& pcm, const Settings& st)
+{
+    int peak = 0;
+    for (int16_t v : pcm) peak = std::max(peak, std::abs((int)v));
+    double gain;
+    if (st.audioNormalize) gain = peak > 0 ? 32767.0 * 0.891 / peak : 1.0;   // -1 dBFS
+    else gain = st.audioVolume / 100.0;
+    size_t clipped = 0;
+    if (gain != 1.0) {
+        for (auto& v : pcm) {
+            long x = lround(v * gain);
+            if (x > 32767) { x = 32767; ++clipped; } else if (x < -32768) { x = -32768; ++clipped; }
+            v = (int16_t)x;
+        }
+    }
+    LOG("audio volume: %s, gain %.3f (%.1f dB), peak before %d, clipped %zu samples",
+        st.audioNormalize ? "normalize" : "manual", gain, gain > 0 ? 20 * log10(gain) : -999.0, peak, clipped);
+}
+
 // after the export: wait for the AVI to be closed, then add audio and clean up
 static void PostProcess(std::wstring aviPath, std::wstring tmpMp4, std::wstring finalMp4, Settings st, bool forceDeleteAvi)
 {
@@ -626,6 +659,7 @@ static void PostProcess(std::wstring aviPath, std::wstring tmpMp4, std::wstring 
         AviAudio a;
         std::vector<int16_t> pcm; UINT32 rate = 0, ch = 0;
         if (ReadAviAudio(aviPath, a) && NormalizePcm(a, pcm, rate, ch)) {
+            ApplyVolume(pcm, st);
             const WAVEFORMATEX* wf = (const WAVEFORMATEX*)a.fmt.data();
             (void)wf;
             LONGLONG off = a.rate ? (LONGLONG)((double)a.start * a.scale * 1e7 / a.rate) : 0;
@@ -969,3 +1003,123 @@ extern "C" HRESULT __stdcall DllCanUnloadNow() { return S_FALSE; }   // MMD plug
 // test helpers (used by the standalone test program, not by MMD)
 extern "C" __declspec(dllexport) void KuroEnc_TestRegister() { KuroEnc_Register(); }
 extern "C" __declspec(dllexport) void KuroEnc_TestSetPath(const wchar_t* avi) { KuroEnc_SetOutputPath(avi ? avi : L""); }
+
+// ---------------------------------------------------------------- 音量の 画面 (「MP4ファイルに出力」 で 保存先を 決めた あと)
+namespace {
+enum { IDC_VOLTB = 3101, IDC_VOLED, IDC_VOLDB, IDC_NORM, IDC_P50, IDC_P100, IDC_P150, IDC_P200 };
+struct VolDlg { HFONT font = nullptr; int vol = 100; int norm = 0; bool busy = false; };
+HWND VCtl(HWND dlg, HFONT f, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id)
+{
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, dlg, (HMENU)(INT_PTR)id, g_self, nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)f, TRUE);
+    return c;
+}
+void VolShow(HWND dlg, VolDlg* st, bool fromEdit)
+{
+    st->busy = true;
+    SendDlgItemMessageW(dlg, IDC_VOLTB, TBM_SETPOS, TRUE, st->vol);
+    if (!fromEdit) SetDlgItemInt(dlg, IDC_VOLED, st->vol, FALSE);
+    wchar_t db[64];
+    if (st->norm) wcscpy_s(db, L"(自動)");
+    else if (st->vol == 0) wcscpy_s(db, L"(無音)");
+    else swprintf_s(db, L"(%+.1f dB)", 20 * log10(st->vol / 100.0));
+    SetDlgItemTextW(dlg, IDC_VOLDB, db);
+    BOOL en = !st->norm;
+    for (int id : { IDC_VOLTB, IDC_VOLED, IDC_P50, IDC_P100, IDC_P150, IDC_P200 }) EnableWindow(GetDlgItem(dlg, id), en);
+    st->busy = false;
+}
+INT_PTR CALLBACK VolProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto st = (VolDlg*)GetWindowLongPtrW(dlg, DWLP_USER);
+    switch (msg) {
+    case WM_INITDIALOG: {
+        st = (VolDlg*)lp; SetWindowLongPtrW(dlg, DWLP_USER, (LONG_PTR)st);
+        st->busy = true;     // 部品を 作る あいだの EN_CHANGE で 音量が 100 に 戻らない ように
+        INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES }; InitCommonControlsEx(&icc);
+        NONCLIENTMETRICSW ncm = { sizeof(ncm) };
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+        st->font = CreateFontIndirectW(&ncm.lfMessageFont);
+        HFONT f = st->font;
+        UINT dpi = GetDpiForWindow(dlg); if (!dpi) dpi = 96;
+        auto S = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
+        RECT rc = { 0, 0, S(440), S(214) };
+        AdjustWindowRectEx(&rc, (DWORD)GetWindowLongW(dlg, GWL_STYLE), FALSE, (DWORD)GetWindowLongW(dlg, GWL_EXSTYLE));
+        SetWindowPos(dlg, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+        VCtl(dlg, f, L"STATIC", L"書き出す 動画の 音量:", SS_LEFT, S(16), S(16), S(300), S(22), -1);
+        HWND tb = VCtl(dlg, f, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP, S(10), S(42), S(260), S(32), IDC_VOLTB);
+        SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, 400));
+        SendMessageW(tb, TBM_SETTICFREQ, 50, 0);
+        SendMessageW(tb, TBM_SETPAGESIZE, 0, 10);
+        VCtl(dlg, f, L"EDIT", L"100", ES_RIGHT | ES_NUMBER | WS_BORDER | WS_TABSTOP, S(280), S(46), S(56), S(24), IDC_VOLED);
+        VCtl(dlg, f, L"STATIC", L"%", SS_LEFT, S(340), S(50), S(16), S(22), -1);
+        VCtl(dlg, f, L"STATIC", L"", SS_LEFT, S(358), S(50), S(80), S(22), IDC_VOLDB);
+        int bx = S(16), bw = S(64), by = S(84);
+        VCtl(dlg, f, L"BUTTON", L"50%", BS_PUSHBUTTON | WS_TABSTOP, bx, by, bw, S(26), IDC_P50);
+        VCtl(dlg, f, L"BUTTON", L"100%", BS_PUSHBUTTON | WS_TABSTOP, bx + S(70), by, bw, S(26), IDC_P100);
+        VCtl(dlg, f, L"BUTTON", L"150%", BS_PUSHBUTTON | WS_TABSTOP, bx + S(140), by, bw, S(26), IDC_P150);
+        VCtl(dlg, f, L"BUTTON", L"200%", BS_PUSHBUTTON | WS_TABSTOP, bx + S(210), by, bw, S(26), IDC_P200);
+        HWND nc = VCtl(dlg, f, L"BUTTON", L"音割れしない 最大の 音量に 自動で そろえる (ノーマライズ)", BS_AUTOCHECKBOX | WS_TABSTOP, S(16), S(122), S(410), S(24), IDC_NORM);
+        SendMessageW(nc, BM_SETCHECK, st->norm ? BST_CHECKED : BST_UNCHECKED, 0);
+        VCtl(dlg, f, L"STATIC", L"※ 100% より 大きく すると 音が 割れる ことが あります。", SS_LEFT, S(16), S(152), S(410), S(20), -1);
+        VCtl(dlg, f, L"BUTTON", L"書き出す", BS_DEFPUSHBUTTON | WS_TABSTOP, S(234), S(178), S(96), S(28), IDOK);
+        VCtl(dlg, f, L"BUTTON", L"キャンセル", BS_PUSHBUTTON | WS_TABSTOP, S(336), S(178), S(92), S(28), IDCANCEL);
+        VolShow(dlg, st, false);
+        return TRUE;
+    }
+    case WM_HSCROLL:
+        if (st && (HWND)lp == GetDlgItem(dlg, IDC_VOLTB) && !st->busy) {
+            st->vol = (int)SendDlgItemMessageW(dlg, IDC_VOLTB, TBM_GETPOS, 0, 0);
+            VolShow(dlg, st, false);
+        }
+        return TRUE;
+    case WM_COMMAND: {
+        int id = LOWORD(wp), code = HIWORD(wp);
+        if (!st) break;
+        if (id == IDC_VOLED && code == EN_CHANGE && !st->busy) {
+            BOOL ok; UINT v = GetDlgItemInt(dlg, IDC_VOLED, &ok, FALSE);
+            if (ok) { st->vol = (int)std::min<UINT>(v, 400); VolShow(dlg, st, true); }
+            return TRUE;
+        }
+        if (id == IDC_VOLED && code == EN_KILLFOCUS) { VolShow(dlg, st, false); return TRUE; }
+        if (id >= IDC_P50 && id <= IDC_P200 && code == BN_CLICKED) {
+            static const int pv[] = { 50, 100, 150, 200 };
+            st->vol = pv[id - IDC_P50]; VolShow(dlg, st, false); return TRUE;
+        }
+        if (id == IDC_NORM && code == BN_CLICKED) {
+            st->norm = SendDlgItemMessageW(dlg, IDC_NORM, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            VolShow(dlg, st, false); return TRUE;
+        }
+        if (id == IDOK || id == IDCANCEL) { EndDialog(dlg, id); return TRUE; }
+        break;
+    }
+    case WM_DESTROY:
+        if (st && st->font) { DeleteObject(st->font); st->font = nullptr; }
+        break;
+    }
+    return FALSE;
+}
+}
+
+// true = 書き出す (選んだ 音量は KuroMP4.ini に 保存して、この あとの 書き出しに 使う)、false = キャンセル
+bool KuroEnc_AskVolume(HWND owner)
+{
+    Settings cur = LoadSettings();
+    VolDlg st; st.vol = cur.audioVolume; st.norm = cur.audioNormalize;
+    LOG("volume dialog open: ini vol %d norm %d", cur.audioVolume, cur.audioNormalize);
+    std::vector<WORD> t(64, 0);
+    auto dt = (DLGTEMPLATE*)t.data();
+    dt->style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
+    dt->cx = 200; dt->cy = 100;
+    WORD* p = (WORD*)(dt + 1);
+    *p++ = 0; *p++ = 0;
+    const wchar_t* title = L"MP4の 音量 (KuroMP4)";
+    for (const wchar_t* c = title; *c; ++c) *p++ = *c;
+    *p++ = 0;
+    INT_PTR r = DialogBoxIndirectParamW(g_self, dt, owner, VolProc, (LPARAM)&st);
+    if (r != IDOK) { LOG("volume dialog: cancel (%lld)", (long long)r); return false; }
+    std::wstring ini = DllDir() + L"\\KuroMP4.ini";
+    WritePrivateProfileStringW(L"Output", L"AudioVolume", std::to_wstring(st.vol).c_str(), ini.c_str());
+    WritePrivateProfileStringW(L"Output", L"AudioNormalize", st.norm ? L"1" : L"0", ini.c_str());
+    LOG("volume dialog: %d%% normalize %d", st.vol, st.norm);
+    return true;
+}
