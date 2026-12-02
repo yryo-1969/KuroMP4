@@ -81,6 +81,7 @@ struct Settings
     int gopSeconds = 1;
     int audioVolume = 100;  // % (0-400)
     int audioNormalize = 0; // 1 = 音割れしない 最大の 音量に 自動で そろえる
+    int notifyDone = 1;     // 1 = MP4 が できたら お知らせを 出す
 };
 static std::wstring DllDir()
 {
@@ -110,7 +111,9 @@ static Settings LoadSettings()
             L"; 音量 (%): 100 = そのまま。0〜400。「MP4ファイルに出力」の ときに 出る 画面でも 変えられる\r\n"
             L"AudioVolume=100\r\n"
             L"; 1 = 音割れしない 最大の 音量に 自動で そろえる (ノーマライズ。AudioVolume は 使わない)\r\n"
-            L"AudioNormalize=0\r\n";
+            L"AudioNormalize=0\r\n"
+            L"; 1 = MP4 が できあがったら 「MP4が できました」 の お知らせを 出す、0 = 出さない\r\n"
+            L"NotifyDone=1\r\n";
         HANDLE h = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE) { DWORD wr; WriteFile(h, txt, (DWORD)(wcslen(txt) * 2), &wr, nullptr); CloseHandle(h); }
     }
@@ -123,6 +126,7 @@ static Settings LoadSettings()
     s.gopSeconds = std::clamp((int)GetPrivateProfileIntW(L"Output", L"KeyframeSeconds", 1, ini.c_str()), 1, 60);
     s.audioVolume = std::clamp((int)GetPrivateProfileIntW(L"Output", L"AudioVolume", 100, ini.c_str()), 0, 400);
     s.audioNormalize = GetPrivateProfileIntW(L"Output", L"AudioNormalize", 0, ini.c_str()) ? 1 : 0;
+    s.notifyDone = GetPrivateProfileIntW(L"Output", L"NotifyDone", 1, ini.c_str()) ? 1 : 0;
     if (s.audioKbps != 96 && s.audioKbps != 128 && s.audioKbps != 160) s.audioKbps = 192;
     return s;
 }
@@ -634,8 +638,14 @@ static void ApplyVolume(std::vector<int16_t>& pcm, const Settings& st)
 }
 
 // after the export: wait for the AVI to be closed, then add audio and clean up
+// 書き出しの あと MP4 を 仕上げて いる 数 (MMD を 閉じる ときに 待つ)
+static std::atomic<int> g_postBusy{ 0 };
+int KuroEnc_PostBusy() { return g_postBusy.load(); }
+struct PostBusyGuard { ~PostBusyGuard() { g_postBusy--; } };
+
 static void PostProcess(std::wstring aviPath, std::wstring tmpMp4, std::wstring finalMp4, Settings st, bool forceDeleteAvi)
 {
+    PostBusyGuard busyGuard;        // g_postBusy は 呼ぶ 前に 増やして ある
     ComInit com;
     EnsureMFStarted();
     bool haveAvi = !aviPath.empty();
@@ -663,25 +673,35 @@ static void PostProcess(std::wstring aviPath, std::wstring tmpMp4, std::wstring 
             const WAVEFORMATEX* wf = (const WAVEFORMATEX*)a.fmt.data();
             (void)wf;
             LONGLONG off = a.rate ? (LONGLONG)((double)a.start * a.scale * 1e7 / a.rate) : 0;
-            DeleteFileW(finalMp4.c_str());
-            if (Remux(tmpMp4, pcm, rate, ch, off, finalMp4, st)) {
+            // 仕上げ中は 別の 名前で 書いて、できあがってから .mp4 に する (途中の ファイルを 開いて しまわない ように)
+            std::wstring muxTmp = ReplaceExt(finalMp4, L".kuromp4_mux.mp4");
+            DeleteFileW(muxTmp.c_str());
+            if (Remux(tmpMp4, pcm, rate, ch, off, muxTmp, st)
+                && MoveFileExW(muxTmp.c_str(), finalMp4.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 DeleteFileW(tmpMp4.c_str());
                 done = true;
                 LOG("post: MP4 with audio -> %s", U8(finalMp4).c_str());
             } else {
-                DeleteFileW(finalMp4.c_str());
-                LOG("post: remux FAILED, keeping video-only mp4");
+                LOG("post: remux FAILED (%lu), keeping video-only mp4", GetLastError());
+                DeleteFileW(muxTmp.c_str());
             }
         } else LOG("post: no audio in avi");
     }
     if (!done) {
         DeleteFileW(finalMp4.c_str());
-        if (MoveFileExW(tmpMp4.c_str(), finalMp4.c_str(), MOVEFILE_REPLACE_EXISTING)) { done = true; LOG("post: video-only MP4 -> %s", U8(finalMp4).c_str()); }
+        if (MoveFileExW(tmpMp4.c_str(), finalMp4.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { done = true; LOG("post: video-only MP4 -> %s", U8(finalMp4).c_str()); }
         else LOG("post: rename failed %lu", GetLastError());
     }
     if (done && haveAvi && (st.deleteAvi || forceDeleteAvi)) {
         BOOL d = DeleteFileW(aviPath.c_str());
         LOG("post: delete dummy avi %s", d ? "ok" : "failed");
+    }
+    if (done && st.notifyDone) {
+        std::wstring msg = L"MP4が できました！\n\n" + finalMp4;
+        MessageBoxW(nullptr, msg.c_str(), L"KuroMP4", MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND);
+    } else if (!done) {
+        std::wstring msg = L"MP4を 仕上げられませんでした。\nKuroMP4.log を 見てください。\n\n" + finalMp4;
+        MessageBoxW(nullptr, msg.c_str(), L"KuroMP4", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
     }
 }
 
@@ -963,6 +983,7 @@ private:
         delete mp4; mp4 = nullptr;
         encFailed = false;
         if (n > 0) {
+            g_postBusy++;
             std::thread(PostProcess, aviPath, tmpMp4, finalMp4, st, mp4Menu).detach();
         } else DeleteFileW(tmpMp4.c_str());
         aviPath.clear();

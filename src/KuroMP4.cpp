@@ -49,6 +49,7 @@ void KuroEnc_Unregister();
 void KuroEnc_SetMp4Override(const std::wstring& dummyAvi, const std::wstring& mp4);
 std::wstring KuroEnc_EnsureIni();
 bool KuroEnc_AskVolume(HWND owner);
+int KuroEnc_PostBusy();
 
 // ---------------------------------------------------------------- log
 HMODULE g_self = nullptr;
@@ -562,6 +563,11 @@ static void OnCallWndProc(const CWPSTRUCT* m)
 static std::pair<bool, LRESULT> OnMainWndProc(HWND h, UINT msg, WPARAM wp, LPARAM);
 static LRESULT CALLBACK MainSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
 {
+    if (msg == WM_CLOSE && KuroEnc_PostBusy() > 0) {
+        // MP4 を 仕上げて いる 途中で MMD を 閉じると、こわれた MP4 に なる
+        MessageBoxW(h, L"まだ MP4 を 仕上げて います。\n「MP4が できました」 が 出てから 閉じてください。", L"KuroMP4", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
     auto r = OnMainWndProc(h, msg, wp, lp);
     if (r.first) return r.second;
     return DefSubclassProc(h, msg, wp, lp);
@@ -658,7 +664,10 @@ class KuroMP4Plugin : public MMDPluginDLL3
 public:
     explicit KuroMP4Plugin(IDirect3DDevice9*) {}
     const char* getPluginTitle() const override { return "KuroMP4"; }
-    void stop() override { if (g_mainWnd) RemoveWindowSubclass(g_mainWnd, MainSubclass, 0x4B4D); KuroEnc_Unregister(); }
+    void stop() override
+    {
+        for (int i = 0; i < 600 && KuroEnc_PostBusy() > 0; ++i) Sleep(100);    // 念のため 仕上げを 最大 60 秒 待つ
+        if (g_mainWnd) RemoveWindowSubclass(g_mainWnd, MainSubclass, 0x4B4D); KuroEnc_Unregister(); }
     // メニューは MMD の 準備が 終わって 描画が 回りだしてから 足す (早すぎると MMD が 落ちる)
     void PostPresent(CONST RECT*, CONST RECT*, HWND, CONST RGNDATA*, HRESULT&) override { ++g_presents; KuroScreen_OnPresent(); }
     void SetTexture(DWORD, IDirect3DBaseTexture9* t) override { KuroScreen_OnSetTexture(t); }
